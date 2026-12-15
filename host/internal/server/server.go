@@ -11,13 +11,18 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"image/jpeg"
+	"image/png"
 	"io/fs"
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -225,7 +230,7 @@ func (s *Server) handler(tool string) mcp.ToolHandler {
 		var blobs [][]byte
 		if composeTools[tool] {
 			var err error
-			if args, blobs, err = s.resolveAttachments(args); err != nil {
+			if args, blobs, err = s.resolveAttachments(tool, args); err != nil {
 				return s.toolError(tool, err), nil
 			}
 		}
@@ -249,31 +254,77 @@ func (s *Server) handler(tool string) mcp.ToolHandler {
 	}
 }
 
-// resolveAttachments reads each named file from the attachment folder and
-// rewrites args.attachments to [{name, blob}], where blob is the index of
-// the file's data in the call's blobs list.
-func (s *Server) resolveAttachments(args json.RawMessage) (json.RawMessage, [][]byte, error) {
+// resolveAttachments reads each named file from the attachment folder.
+// Attachments and inline images share the call's blob indices and limits
+// but stay in separate lists so an inline image is not also attached.
+func (s *Server) resolveAttachments(tool string, args json.RawMessage) (json.RawMessage, [][]byte, error) {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(args, &obj); err != nil {
 		return nil, nil, bridge.CallError{Code: "invalid_argument", Message: "Arguments must be an object"}
 	}
-	raw, ok := obj["attachments"]
-	if !ok || string(raw) == "null" {
-		return args, nil, nil
-	}
 	var names []string
-	if err := json.Unmarshal(raw, &names); err != nil {
+	if raw := obj["attachments"]; raw != nil && json.Unmarshal(raw, &names) != nil {
 		return nil, nil, bridge.CallError{Code: "invalid_argument", Message: "attachments must be a list of file names"}
 	}
-	if len(names) > maxAttachments {
+	var images []struct {
+		ID       string `json:"id"`
+		Filename string `json:"filename"`
+		Width    *int   `json:"width"`
+	}
+	if raw := obj["inline_images"]; raw != nil && string(raw) != "null" {
+		if tool == "mail_send" {
+			return nil, nil, bridge.CallError{Code: "invalid_argument", Message: "inline_images is only for mail_compose and mail_draft"}
+		}
+		if err := json.Unmarshal(raw, &images); err != nil {
+			return nil, nil, bridge.CallError{Code: "invalid_argument", Message: "inline_images must list images with id, filename and optional integer width"}
+		}
+	}
+	if names == nil && len(images) == 0 {
+		return args, nil, nil
+	}
+	if len(names)+len(images) > maxAttachments {
 		return nil, nil, bridge.CallError{Code: "too_large", Message: "Too many attachments (max 20)"}
 	}
-	type ref struct {
-		Name string `json:"name"`
-		Blob int    `json:"blob"`
+	if len(images) > 0 {
+		if string(obj["html"]) != "true" {
+			return nil, nil, bridge.CallError{Code: "invalid_argument", Message: "inline_images requires html set to true"}
+		}
+		if !s.b.SupportsInlineImages() {
+			return nil, nil, bridge.CallError{Code: "not_supported", Message: "Update the MCP for Thunderbird add-on to embed inline images"}
+		}
 	}
-	refs := make([]ref, 0, len(names))
-	blobs := make([][]byte, 0, len(names))
+	seen := map[string]bool{}
+	for _, img := range images {
+		if strings.TrimSpace(img.ID) == "" || seen[img.ID] {
+			return nil, nil, bridge.CallError{Code: "invalid_argument", Message: "Each inline image needs a unique, non-empty id"}
+		}
+		seen[img.ID] = true
+		if img.Filename == "" {
+			return nil, nil, bridge.CallError{Code: "invalid_argument", Message: "Each inline image needs a filename"}
+		}
+		if img.Width != nil && *img.Width < 1 {
+			return nil, nil, bridge.CallError{Code: "invalid_argument", Message: "Inline image width must be a positive integer"}
+		}
+		for _, name := range names {
+			if name == img.Filename || (runtime.GOOS == "windows" && strings.EqualFold(name, img.Filename)) {
+				return nil, nil, bridge.CallError{Code: "invalid_argument", Message: "Leave files used in inline_images out of attachments"}
+			}
+		}
+	}
+
+	type ref struct {
+		Name  string `json:"name"`
+		Blob  int    `json:"blob"`
+		ID    string `json:"id,omitempty"`
+		Type  string `json:"type,omitempty"`
+		Width *int   `json:"width,omitempty"`
+	}
+	n := len(names)
+	for _, img := range images {
+		names = append(names, img.Filename)
+	}
+	refs := make([]ref, len(names))
+	blobs := make([][]byte, len(names))
 	dir := s.attachmentDir()
 	total := 0
 	for i, name := range names {
@@ -284,15 +335,44 @@ func (s *Server) resolveAttachments(args json.RawMessage) (json.RawMessage, [][]
 		if total += len(data); total > maxAttachmentTotal {
 			return nil, nil, bridge.CallError{Code: "too_large", Message: "Attachments exceed 50 MiB in total"}
 		}
-		refs = append(refs, ref{Name: base, Blob: i})
-		blobs = append(blobs, data)
+		refs[i] = ref{Name: base, Blob: i}
+		if i >= n {
+			img := images[i-n]
+			refs[i].ID, refs[i].Width = img.ID, img.Width
+			refs[i].Type = inlineImageType(base, data)
+			if refs[i].Type == "" {
+				return nil, nil, bridge.CallError{Code: "invalid_argument", Message: "Inline images must be PNG or JPEG files (.png, .jpg or .jpeg)"}
+			}
+		}
+		blobs[i] = data
 	}
-	obj["attachments"], _ = json.Marshal(refs)
+	if n > 0 {
+		obj["attachments"], _ = json.Marshal(refs[:n])
+	}
+	if len(images) > 0 {
+		obj["inline_images"], _ = json.Marshal(refs[n:])
+	}
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return nil, nil, err
 	}
 	return out, blobs, nil
+}
+
+// Check the image header and file extension here, leaving pixel decoding
+// to Thunderbird. Neither the caller nor a file name can set a MIME type.
+func inlineImageType(name string, data []byte) string {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".png":
+		if _, err := png.DecodeConfig(bytes.NewReader(data)); err == nil {
+			return "image/png"
+		}
+	case ".jpg", ".jpeg":
+		if _, err := jpeg.DecodeConfig(bytes.NewReader(data)); err == nil {
+			return "image/jpeg"
+		}
+	}
+	return ""
 }
 
 // fileError maps attachment-folder errors to the shared error codes.

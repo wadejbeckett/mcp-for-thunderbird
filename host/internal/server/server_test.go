@@ -8,10 +8,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"log"
 	"net"
@@ -404,6 +408,121 @@ func TestDraftAttachmentResolved(t *testing.T) {
 	}
 }
 
+func (h *harness) helloWithImages(t *testing.T) {
+	t.Helper()
+	h.addon.send(map[string]any{"type": "hello", "protocol": bridge.ProtocolVersion, "inlineImages": true})
+	if _, err := h.srv.b.WaitHello(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInlineImageBlobs(t *testing.T) {
+	tools := []string{"mail_compose", "mail_draft"}
+	h := newHarness(t, tools)
+	h.helloWithImages(t)
+	var p, j bytes.Buffer
+	img := image.NewGray(image.Rect(0, 0, 2, 1))
+	if err := png.Encode(&p, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := jpeg.Encode(&j, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{"one.PNG": p.Bytes(), "two.jpg": j.Bytes(), "note.txt": []byte("note")} {
+		if err := os.WriteFile(filepath.Join(h.attDir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cs := h.connect(t, nil)
+	for _, tool := range tools {
+		args := map[string]any{
+			"kind": "reply", "id": "m1.x", "html": true,
+			"body": `<mcp-image id="a"></mcp-image><p>More</p><mcp-image id="b"></mcp-image>`,
+			"inline_images": []map[string]any{
+				{"id": "a", "filename": "one.PNG", "width": 900}, {"id": "b", "filename": "two.jpg"},
+			},
+		}
+		want := [][]byte{p.Bytes(), j.Bytes()}
+		if tool == "mail_draft" {
+			args["attachments"] = []string{"note.txt"}
+			want = append([][]byte{[]byte("note")}, want...)
+		}
+		res, err := call(t, cs, tool, args)
+		if err != nil || res.IsError {
+			t.Fatalf("%s: %v %+v", tool, err, res)
+		}
+		c := h.addon.lastCall()
+		ids, _ := c["blobs"].([]any)
+		if len(ids) != len(want) {
+			t.Fatalf("%s: %d blobs, want %d", tool, len(ids), len(want))
+		}
+		for i, data := range want {
+			h.addon.mu.Lock()
+			got := h.addon.blobs[ids[i].(string)]
+			h.addon.mu.Unlock()
+			if !bytes.Equal(got, data) {
+				t.Errorf("%s: wrong data for blob %d", tool, i)
+			}
+		}
+		got := c["args"].(map[string]any)
+		atts, _ := got["attachments"].([]any)
+		if len(atts) != len(want)-2 || got["body"] != args["body"] || got["id"] != args["id"] {
+			t.Fatalf("%s: unexpected args %v", tool, got)
+		}
+		images := got["inline_images"].([]any)
+		a, b := images[0].(map[string]any), images[1].(map[string]any)
+		if a["id"] != "a" || a["name"] != "one.PNG" || a["type"] != "image/png" || a["blob"] != float64(len(atts)) || a["width"] != float64(900) ||
+			b["id"] != "b" || b["name"] != "two.jpg" || b["type"] != "image/jpeg" || b["blob"] != float64(len(atts)+1) || b["width"] != nil {
+			t.Errorf("%s: image references = %v", tool, images)
+		}
+	}
+}
+
+func TestInlineImageErrors(t *testing.T) {
+	h := newHarness(t, []string{"mail_compose", "mail_send"})
+	cs := h.connect(t, nil)
+	args := map[string]any{"kind": "new", "html": true, "body": `<mcp-image id="a"></mcp-image>`, "attachments": []string{}}
+	check := func(tool, code string, images any) {
+		t.Helper()
+		args["inline_images"] = images
+		res, err := call(t, cs, tool, args)
+		if err != nil || !res.IsError || !strings.HasPrefix(text(res), code+": ") {
+			t.Errorf("%s %v: got %v %+v, want %s", tool, images, err, res, code)
+		}
+	}
+	// Older add-ons accept a call with attachments: [] but ignore inline_images.
+	images := []any{map[string]any{"id": "a", "filename": "one.png"}}
+	check("mail_compose", "not_supported", images)
+	h.helloWithImages(t)
+	if err := os.WriteFile(filepath.Join(h.attDir, "one.png"), []byte("<svg onload='x()'/>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("mail_compose", "invalid_argument", images)
+	check("mail_compose", "invalid_argument", []any{
+		map[string]any{"id": "a", "filename": "x.png"}, map[string]any{"id": "a", "filename": "y.png"},
+	})
+	check("mail_compose", "invalid_argument", []any{map[string]any{"id": " ", "filename": "x.png"}})
+	check("mail_compose", "invalid_argument", []any{map[string]any{"id": "a", "blob": 0, "type": "image/png"}})
+	for _, width := range []any{0, -1, 0.5, "12"} {
+		check("mail_compose", "invalid_argument", []any{map[string]any{"id": "a", "filename": "x.png", "width": width}})
+	}
+	check("mail_compose", "refused", []any{map[string]any{"id": "a", "filename": "../one.png"}})
+	check("mail_compose", "not_found", []any{map[string]any{"id": "a", "filename": "missing.png"}})
+	args["attachments"] = make([]string, 20)
+	check("mail_compose", "too_large", images)
+	args["attachments"] = []string{"x.png"}
+	check("mail_compose", "invalid_argument", []any{map[string]any{"id": "a", "filename": "x.png"}})
+	delete(args, "attachments")
+	args["html"] = false
+	check("mail_compose", "invalid_argument", []any{map[string]any{"id": "a", "filename": "x.png"}})
+	delete(args, "kind")
+	args["html"], args["to"], args["subject"] = true, []string{"tester@example.invalid"}, "test"
+	check("mail_send", "invalid_argument", []any{map[string]any{"id": "a", "filename": "x.png"}})
+	if h.addon.callCount() != 0 {
+		t.Fatal("invalid image call reached the add-on")
+	}
+}
+
 func TestEndpointIsMCPOnly(t *testing.T) {
 	h := newHarness(t, []string{"mail_search"})
 	req, _ := http.NewRequest(http.MethodGet, strings.TrimSuffix(h.url, "/mcp")+"/other", nil)
@@ -439,6 +558,27 @@ func TestAttachmentsBounded(t *testing.T) {
 		t.Fatalf("repeated: isError=%v text=%q", res.IsError, text(res))
 	}
 
+	// With the whole 50 MiB used by attachments, even a tiny image is too much.
+	h.helloWithImages(t)
+	var p bytes.Buffer
+	if err := png.Encode(&p, image.NewGray(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.attDir, "tiny.png"), p.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(big, 25<<20); err != nil {
+		t.Fatal(err)
+	}
+	res, err = call(t, cs, "mail_draft", map[string]any{
+		"kind": "new", "html": true, "body": `<mcp-image id="a"></mcp-image>`,
+		"attachments":   []string{"big.bin", "big.bin"},
+		"inline_images": []map[string]any{{"id": "a", "filename": "tiny.png"}},
+	})
+	if err != nil || !res.IsError || text(res) != "too_large: Attachments exceed 50 MiB in total" {
+		t.Fatalf("mixed attachments and image: %v %+v", err, res)
+	}
+
 	// 21 entries are too many, whatever their size. The schema says
 	// maxItems 20, so bypass client-side checks by calling the handler.
 	names := make([]string, 21)
@@ -446,7 +586,7 @@ func TestAttachmentsBounded(t *testing.T) {
 		names[i] = "small.txt"
 	}
 	args, _ := json.Marshal(map[string]any{"kind": "new", "body": "hi", "attachments": names})
-	_, _, rerr := h.srv.resolveAttachments(args)
+	_, _, rerr := h.srv.resolveAttachments("mail_draft", args)
 	var ce bridge.CallError
 	if !errors.As(rerr, &ce) || ce.Code != "too_large" || ce.Message != "Too many attachments (max 20)" {
 		t.Fatalf("21 entries: err = %v", rerr)
@@ -460,7 +600,7 @@ func TestAttachmentsBounded(t *testing.T) {
 	}
 
 	// Exactly 20 small entries pass.
-	if _, blobs, err := h.srv.resolveAttachments(mustJSON(map[string]any{"attachments": names[:20]})); err != nil || len(blobs) != 20 {
+	if _, blobs, err := h.srv.resolveAttachments("mail_draft", mustJSON(map[string]any{"attachments": names[:20]})); err != nil || len(blobs) != 20 {
 		t.Fatalf("20 entries: %v, %d blobs", err, len(blobs))
 	}
 }

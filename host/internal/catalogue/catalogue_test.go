@@ -269,6 +269,26 @@ func TestAttachmentsMaxItems(t *testing.T) {
 	}
 }
 
+func TestInlineImages(t *testing.T) {
+	for _, name := range []string{"mail_compose", "mail_draft"} {
+		a := props(t, name)["inline_images"]
+		if a["type"] != "array" || a["maxItems"] != 20 || !strings.Contains(a["description"].(string), "<mcp-image") {
+			t.Fatalf("%s inline_images = %v", name, a)
+		}
+		item := a["items"].(map[string]any)
+		if strings.Join(item["required"].([]string), ",") != "id,filename" || item["additionalProperties"] != false {
+			t.Errorf("%s inline image = %v", name, item)
+		}
+		width := item["properties"].(map[string]any)["width"].(map[string]any)
+		if width["type"] != "integer" || width["minimum"] != 1 {
+			t.Errorf("%s width = %v", name, width)
+		}
+	}
+	if _, ok := props(t, "mail_send")["inline_images"]; ok {
+		t.Error("mail_send must not take inline_images")
+	}
+}
+
 func TestAttachmentAndFilterSuggestDescriptions(t *testing.T) {
 	a := byName(t, "mail_attachment").Description
 	if !strings.Contains(a, "inline") || strings.Contains(a, "for text types, extracted text") {

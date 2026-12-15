@@ -211,6 +211,7 @@ export function createBackground({ setTimeout: setT = globalThis.setTimeout, cle
     send({
       type: "hello",
       protocol: PROTOCOL,
+      inlineImages: true,
       version: m().runtime.getManifest().version,
       instance: s.instance,
       tools,
@@ -340,24 +341,32 @@ export function createBackground({ setTimeout: setT = globalThis.setTimeout, cle
     if (msg.last) b.done = true;
   }
 
-  // withAttachments resolves call.args.attachments[i].blob (an index into
-  // call.blobs, ruling R15) to {name, data: Uint8Array}.
+  // Attachments and inline images index the same call.blobs (ruling R15).
+  // Each image must have its own host-supplied bytes. In particular, a
+  // caller through an older host cannot reuse an ordinary attachment.
   function withAttachments(call) {
     const ids = Array.isArray(call.blobs) ? call.blobs : [];
     const args = call.args;
-    if (!args || !Array.isArray(args.attachments)) {
+    if (!Array.isArray(args?.attachments) && !Array.isArray(args?.inline_images)) {
       if (ids.length) throw { code: "invalid_argument", message: "Attachment data was sent without attachments." };
       return call;
     }
-    const attachments = args.attachments.map((a) => {
-      if (!a || typeof a !== "object" || !Number.isInteger(a.blob)) return a;
+    const used = new Set();
+    const resolve = (a) => {
+      if (!Number.isInteger(a?.blob)) throw { code: "invalid_argument", message: "Missing file data. Update the MCP for Thunderbird host." };
       const b = blobs.get(ids[a.blob]);
-      if (a.blob < 0 || a.blob >= ids.length || !b || !b.done || b.bad) {
+      if (!b || !b.done || b.bad || used.has(b)) {
         throw { code: "invalid_argument", message: "Attachment data did not arrive complete." };
       }
+      used.add(b);
       return { name: a.name, data: concat(b.chunks) };
-    });
-    return { ...call, args: { ...args, attachments } };
+    };
+    const ready = { ...args };
+    if (Array.isArray(args.attachments)) ready.attachments = args.attachments.map(resolve);
+    if (Array.isArray(args.inline_images)) {
+      ready.inline_images = args.inline_images.map((a) => ({ ...resolve(a), id: a.id, type: a.type, width: a.width }));
+    }
+    return { ...call, args: ready };
   }
 
   // onCall answers one call. The call's blobs are freed once its

@@ -78,8 +78,17 @@ func composeProps() m {
 		"bcc":         strs("Bcc recipients."),
 		"subject":     str("Subject; defaults to the original's for replies and forwards."),
 		"body":        str(bodyDesc),
-		"html":        boolean(htmlDesc),
+		"html":        boolean(htmlDesc + " To put a local image in the body, use inline_images with a matching mcp-image placeholder."),
 		"attachments": attachments(),
+		"inline_images": m{
+			"type": "array", "maxItems": maxAttachments,
+			"description": `With html set to true, embed a PNG or JPEG from the attachment folder at each <mcp-image id="example"></mcp-image> in the body. Give each placeholder its own id and one matching entry. Leave these files out of attachments. Both lists together allow at most 20 files and 50 MiB.`,
+			"items": schema([]string{"id", "filename"}, m{
+				"id":       str("Unique id of the matching mcp-image placeholder."),
+				"filename": str("File name in the attachment folder."),
+				"width":    m{"type": "integer", "minimum": 1, "description": "Display width in pixels."},
+			}),
+		},
 	}
 }
 

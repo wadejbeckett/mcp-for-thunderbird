@@ -64,6 +64,7 @@ test("hello carries protocol 1, version, instance, enabled tools, attachmentDir 
   assert.deepEqual(hello, {
     type: "hello",
     protocol: 1,
+    inlineImages: true,
     version: "1.2.3",
     instance: s.instance,
     tools: ["mail_accounts", "mail_folders", "mail_search", "mail_read", "mail_thread", "mail_attachment", "mail_filter_suggest", "mail_tags", "mail_mark", "mail_tag", "mail_move", "mail_archive", "mail_trash"],
@@ -238,6 +239,35 @@ test("blobs are reassembled into call.args.attachments[i].data and freed after t
   assert.equal(Buffer.from(got[0].data).toString(), "second file");
   assert.deepEqual([...got[1].data], [...one, ...two]);
   assert.equal(bg.blobCount(), 0);
+});
+
+test("inline_images use their own host blobs, also without other attachments", async () => {
+  await save({ groups: { compose: true } });
+  let got;
+  HANDLERS.mail_draft = async (args) => { got = args; };
+  await bg.start();
+  const port = mock.lastPort();
+  welcome(port);
+  const image = { id: "x", name: "test.png", type: "image/png", width: 900 };
+  for (const mixed of [false, true]) {
+    const blobs = mixed ? ["file", "img"] : ["img"];
+    for (const blob of blobs) port.receive({ type: "blob", blob, seq: 0, last: true, data: blob === "img" ? "AQI=" : "Aw==" });
+    const args = { inline_images: [{ ...image, blob: blobs.length - 1 }] };
+    if (mixed) args.attachments = [{ name: "notes", blob: 0 }];
+    port.receive({ type: "call", id: "img", tool: "mail_draft", blobs, args });
+    await flush();
+    assert.deepEqual(got.inline_images, [{ ...image, data: new Uint8Array([1, 2]) }]);
+    if (mixed) assert.deepEqual([...got.attachments[0].data], [3]);
+    assert.equal(bg.blobCount(), 0);
+  }
+  for (const ref of [{ ...image, blob: 0 }, { ...image, blob: 1 }, { id: "x", filename: "test.png" }]) {
+    port.receive({ type: "blob", blob: "file", seq: 0, last: true, data: "Aw==" });
+    port.receive({ type: "call", id: "bad", tool: "mail_draft", blobs: ["file"],
+      args: { inline_images: [ref], attachments: [{ name: "notes", blob: 0 }] } });
+    await flush();
+    assert.equal(port.sentOfType("result").at(-1).error.code, "invalid_argument");
+    assert.equal(bg.blobCount(), 0);
+  }
 });
 
 test("a call naming a missing blob is invalid_argument and frees its blobs", async () => {

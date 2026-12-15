@@ -104,6 +104,7 @@ type frame struct {
 	Instance      string          `json:"instance,omitempty"`
 	Tools         []string        `json:"tools,omitempty"`
 	AttachmentDir string          `json:"attachmentDir,omitempty"`
+	InlineImages  bool            `json:"inlineImages,omitempty"`
 	Thunderbird   string          `json:"thunderbird,omitempty"`
 	OK            *bool           `json:"ok,omitempty"`
 	Content       json.RawMessage `json:"content,omitempty"`
@@ -137,17 +138,18 @@ type Bridge struct {
 	// before then knows nothing reached Thunderbird.
 	writes chan writeReq
 
-	mu          sync.Mutex
-	pending     map[string]chan outcome
-	closed      bool
-	mismatched  bool // the add-on speaks another protocol: serve nothing
-	helloed     bool // a hello was accepted; later ones are ignored
-	callTimeout time.Duration
-	onTools     func([]string)
-	onConfig    func(string)
-	onRotate    func()
-	onToken     func() (string, string)
-	onClients   func([]string) []ClientStatus
+	mu           sync.Mutex
+	pending      map[string]chan outcome
+	closed       bool
+	mismatched   bool // the add-on speaks another protocol: serve nothing
+	helloed      bool // a hello was accepted; later ones are ignored
+	inlineImages bool // the add-on understands inline image blob references
+	callTimeout  time.Duration
+	onTools      func([]string)
+	onConfig     func(string)
+	onRotate     func()
+	onToken      func() (string, string)
+	onClients    func([]string) []ClientStatus
 
 	startOnce sync.Once
 	helloCh   chan helloOutcome
@@ -268,6 +270,14 @@ func (b *Bridge) Start() { b.startOnce.Do(func() { go b.readLoop() }) }
 
 // Done is closed when the add-on's stream has ended.
 func (b *Bridge) Done() <-chan struct{} { return b.done }
+
+// SupportsInlineImages reports whether the add-on announced support in
+// its hello. Older add-ons can silently drop images on a mixed call.
+func (b *Bridge) SupportsInlineImages() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.inlineImages
+}
 
 // WaitHello blocks until the add-on's hello arrives. A hello with another
 // protocol version is answered with welcome ok:false and returns an error.
@@ -504,6 +514,7 @@ func (b *Bridge) dispatch(f frame) {
 		}
 		if f.Protocol == ProtocolVersion && !b.mismatched {
 			b.helloed = true
+			b.inlineImages = f.InlineImages
 		}
 		b.mu.Unlock()
 		if f.Protocol != ProtocolVersion {

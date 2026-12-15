@@ -800,6 +800,111 @@ test("mail_compose, mail_draft and mail_send take an HTML body with html: true",
   assert.equal(r.error.code, "invalid_argument");
 });
 
+// Node has no image decoder. Thunderbird decodes the host's PNG/JPEG
+// bytes before the first change to a draft or window.
+const inlinePng = { id: "shot", name: "shot.png", type: "image/png", data: new Uint8Array([1, 2]), width: 900 };
+const inlineBody = '<p>Before</p><mcp-image id="shot" /><p>After</p>';
+const withImage = { kind: "new", html: true, body: inlineBody, inline_images: [inlinePng] };
+
+function mockDecoder(t) {
+  globalThis.createImageBitmap = async (blob) => {
+    if (!blob.size) throw new Error("broken image");
+    return { close() {} };
+  };
+  t.after(() => delete globalThis.createImageBitmap);
+}
+
+test("mail_compose inserts only mapped images, keeping children after a self-closing marker", async (t) => {
+  mockDecoder(t);
+  const o = original();
+  const body = inlineBody + '<mcp-image id="second" src="file:///ignored" onerror="bad()"></mcp-image>' +
+    '<img src="https://invalid.test"><img src="data:image/png;base64,ABCD"><p>End</p>';
+  const r = await call("mail_compose", {
+    ...withImage, kind: "reply", id: o.id, to: ["override@example.test"], body,
+    inline_images: [{ id: "second", name: 'b"&.jpg', data: new Uint8Array([3]), type: "image/jpeg" }, inlinePng],
+    attachments: [{ name: "extra.txt", data: new Uint8Array([4]) }],
+  });
+  assert.ok(r.ok, JSON.stringify(r));
+  const [id, kind, details] = mock.calls.compose.find(([f]) => f === "beginReply")[1];
+  assert.equal(id, o.num);
+  assert.equal(kind, "replyToSender");
+  assert.deepEqual(details.to, ["override@example.test"]);
+  assert.equal(details.isPlainText, false);
+  assert.deepEqual(details.attachments.map((a) => a.name), ["extra.txt"]);
+  const { args } = mock.calls.compose.find(([f]) => f === "executeScript")[1][0];
+  const doc = new DOMParser().parseFromString('<html><body><div class="moz-signature">Sig</div><blockquote>Quote</blockquote></body></html>', "text/html");
+  inDocument(doc, () => insertAtTop(...args));
+  assert.deepEqual(Array.from(doc.body.children, (n) => n.localName), ["p", "img", "p", "img", "p", "div", "blockquote"]);
+  assert.equal(doc.body.textContent, "BeforeAfterEndSigQuote");
+  const [a, b] = doc.querySelectorAll("img");
+  assert.equal(a.getAttribute("width"), "900");
+  assert.equal(a.getAttribute("src"), "data:image/png;base64,AQI=");
+  assert.equal(b.getAttribute("src"), "data:image/jpeg;base64,Aw==");
+  assert.equal(b.hasAttribute("width"), false);
+  assert.doesNotMatch(doc.body.innerHTML, /onerror|file:|invalid\.test|ABCD|mcp-image/);
+});
+
+function mimeChildren(part) {
+  const boundary = /boundary="([^"]+)"/.exec(part.headers["content-type"])[1];
+  return part.body.split("--" + boundary).slice(1, -1).map((p) => parse(p.replace(/^\r\n/, "")));
+}
+
+test("mail_draft relates each image to the HTML only, inside mixed for extra files", async (t) => {
+  mockDecoder(t);
+  const o = original();
+  const list = mock.messenger.accounts.list;
+  mock.messenger.accounts.list = async () => {
+    const accounts = await list();
+    accounts[0].identities[0].signature = "Test Sig";
+    return accounts;
+  };
+  const args = { ...withImage, kind: "reply", id: o.id, to: ["override@example.test"],
+    attachments: [{ name: "extra.txt", data: new Uint8Array([4]) }] };
+  assert.ok((await call("mail_draft", args)).ok);
+  const outer = parse(mock.calls.import[0].raw);
+  assert.equal(outer.headers["in-reply-to"], "<child-2@seed.test>");
+  assert.equal(outer.headers.references, "<root-1@seed.test> <child-2@seed.test>");
+  assert.equal(outer.headers.to, "override@example.test");
+  assert.match(outer.headers["content-type"], /^multipart\/mixed/);
+  const mixed = mimeChildren(outer);
+  assert.equal(mixed.length, 2);
+  assert.equal(mixed[1].headers["content-disposition"], 'attachment; filename="extra.txt"');
+  assert.match(mixed[0].headers["content-type"], /^multipart\/related/);
+  const related = mimeChildren(mixed[0]);
+  assert.equal(related.length, 2);
+  const [text, image] = related;
+  const html = b64text(text.body);
+  assert.match(html, /Before.*<img [^>]+width="900".*After.*<blockquote/s);
+  // An image alone must not change the draft's signature handling.
+  assert.doesNotMatch(html, /Test Sig|mcp-image|data:image/);
+  assert.equal(image.headers["content-id"], "<" + /src="cid:([^"]+)"/.exec(html)[1] + ">");
+  assert.match(image.headers["content-type"], /^image\/png/);
+  assert.match(image.headers["content-disposition"], /^inline/);
+  assert.deepEqual([...Buffer.from(image.body, "base64")], [1, 2]);
+  assert.ok((await call("mail_draft", withImage)).ok);
+  assert.match(parse(mock.calls.import[1].raw).headers["content-type"], /^multipart\/related/);
+});
+
+test("invalid inline images fail before a window, draft or send", async (t) => {
+  mockDecoder(t);
+  for (const change of [
+    { html: false }, { inline_images: undefined }, { inline_images: [] }, { inline_images: "shot" },
+    { body: "<p>No image</p>" }, { body: '<mcp-image id="unknown"></mcp-image>' },
+    { body: "<mcp-image></mcp-image>" }, { body: inlineBody + inlineBody },
+    { body: '<svg><mcp-image id="shot"/></svg>' },
+    { inline_images: [inlinePng, inlinePng] },
+    ...[{ width: 0 }, { width: 1.5 }, { id: "" }, { type: "image/svg+xml" }, { data: [] }, { data: new Uint8Array() }]
+      .map((fields) => ({ inline_images: [{ ...inlinePng, ...fields }] })),
+  ]) {
+    for (const tool of ["mail_draft", "mail_compose"]) {
+      const r = await call(tool, { ...withImage, ...change });
+      assert.equal(r.error?.code, "invalid_argument", JSON.stringify({ change, r }));
+    }
+  }
+  assert.equal((await send(withImage)).error?.code, "invalid_argument");
+  assert.equal(mock.calls.compose.length + mock.calls.import.length + mock.calls.sendMessage.length, 0);
+});
+
 test("mail_compose reply with html: true puts the HTML above the quote", async () => {
   const o = original();
   const r = await call("mail_compose", { kind: "reply", id: o.id, body: "<ul><li>one</li></ul>", html: true });

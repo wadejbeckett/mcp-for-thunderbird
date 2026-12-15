@@ -29,7 +29,23 @@ The tools come in groups, and you switch each group on or off in the add-on's op
 
 AI apps write the body of a message as plain text, and the add-on turns it into an HTML message: a blank line starts a new paragraph, a paragraph of lines that start with `- ` or `* ` becomes a bulleted list, and a paragraph of lines that start with `1. `, `2. ` and so on becomes a numbered list. An indented line continues the list item above it. A list needs a blank line between it and the text around it; otherwise its lines stay as typed.
 
-An AI app can send the body as HTML instead, with `html` set to true, when it needs tables or formatting. The add-on keeps paragraphs, line breaks, bulleted and numbered lists, bold and italic, links to web and mail addresses, and tables, and gives each table a border and cell padding so it reads the same in Thunderbird and in the recipient's mail program. Everything else is removed: scripts, styles, images and any other markup. The identity's signature and, in a reply or forward, the quoted original still follow the text.
+An AI app can send the body as HTML instead, with `html` set to true, when it needs tables or formatting. The add-on keeps paragraphs, line breaks, bulleted and numbered lists, bold and italic, links to web and mail addresses, and tables, and gives each table a border and cell padding so it reads the same in Thunderbird and in the recipient's mail program. It removes scripts, styles and ordinary `img` tags. In a compose window, Thunderbird keeps the identity's signature and the quoted original.
+
+To include screenshots in `mail_compose` or `mail_draft`, put PNG or JPEG files in your attachment folder. Give each image a unique id and put one matching placeholder where the image belongs. For example, a reply can use these arguments, replacing the message id with the one from `mail_search`.
+
+```json
+{
+  "kind": "reply",
+  "id": "<message id>",
+  "html": true,
+  "body": "<p>Open Settings here.</p><mcp-image id=\"settings\"></mcp-image><p>Then choose Save.</p>",
+  "inline_images": [{"id": "settings", "filename": "settings.png", "width": 900}]
+}
+```
+
+The optional `width` is in pixels. Inline images travel with the message. Leave them out of `attachments`, which is for separate files. The two lists share the limit of 20 files and 50 MiB per message. The host and add-on both need inline image support. Direct send does not accept `inline_images`.
+
+Review each picture before sending. The recipient gets the full file, including any metadata, even when it appears small in the message. Use `mail_compose` if you want Thunderbird to insert the identity's signature.
 
 A reply or forward goes out from the identity the original was addressed to, as in Thunderbird: one of its own account's identities first, then one of any other enabled account; for mail you sent, from the identity that sent it. An AI app can name another identity, by its address, with `from`: for a reply or forward, an identity of any enabled account; for a new message or a direct send, one of the account's identities. A draft written from another account's identity is saved in that account's Drafts folder. With `account`, a reply or forward is written from that account, and saved in its Drafts folder, even when the original is in another account. A reply can go to a mailing list (kind `reply_list`) when the original names one in its List-Post header, and a forward can attach the whole original message (`forward_as` set to `attachment`) instead of quoting it. `mail_compose` returns the ids of the compose tab and window it opened.
 

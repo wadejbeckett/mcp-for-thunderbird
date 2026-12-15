@@ -176,6 +176,40 @@ function attachmentsArg(args) {
   return out;
 }
 
+// Only the host chooses a file and determines its type. Decode the
+// actual bytes too, so a truncated image cannot leave a broken draft.
+async function inlineImages(args, a, draft) {
+  const images = args.inline_images;
+  if (images === undefined) return [];
+  if (!Array.isArray(images)) fail("invalid_argument", "inline_images must be a list.");
+  if (images.length && !a.html) fail("invalid_argument", "inline_images requires html: true.");
+  let total = a.attachments.reduce((n, x) => n + x.data.byteLength, 0);
+  const seen = new Set();
+  const out = [];
+  for (const image of images) {
+    if (typeof image?.id !== "string" || !image.id.trim() || seen.has(image.id)) {
+      fail("invalid_argument", "Each inline image needs a unique, non-empty id.");
+    }
+    seen.add(image.id);
+    const { id, name, data, type, width } = image;
+    if (typeof name !== "string" || !(data instanceof Uint8Array) || !["image/png", "image/jpeg"].includes(type)) {
+      fail("invalid_argument", "Expected a PNG or JPEG from the attachment folder.");
+    }
+    if (width !== undefined && (!Number.isSafeInteger(width) || width < 1)) fail("invalid_argument", "Image width must be a positive integer.");
+    total += data.byteLength;
+    if (total > ATTACHMENT.maxBytes) fail("too_large", TOO_LARGE);
+    try {
+      const bitmap = await globalThis.createImageBitmap(new Blob([data], { type }));
+      bitmap.close();
+    } catch {
+      fail("invalid_argument", `Could not decode the inline image ${baseName(name)}.`);
+    }
+    const cid = draft ? `${globalThis.crypto.randomUUID()}@mcp-for-thunderbird.invalid` : null;
+    out.push({ id, name: baseName(name), data, type, width, cid });
+  }
+  return out;
+}
+
 function htmlArg(args) {
   const v = args.html;
   if (v !== undefined && typeof v !== "boolean") fail("invalid_argument", "html must be true or false.");
@@ -291,10 +325,11 @@ function close(f) {
 // cleanHtml rebuilds an HTML body from the elements and attributes in
 // ALLOWED: text is escaped again and loses invisible characters, a link
 // keeps only an http, https or mailto address, and nothing else (styles,
-// classes, event handlers, images) is kept. The document is parsed inert
-// (see clean.js). The walk keeps its own stack of open elements, so deep
-// nesting cannot overflow the call stack.
-export function cleanHtml(src) {
+// classes, event handlers, images) is kept. Only an mcp-image with a
+// matching file can generate an image. The document is parsed inert (see
+// clean.js). The walk keeps its own stack so deep nesting stays safe.
+export function cleanHtml(src, images = []) {
+  const unused = new Map(images.map((image) => [image.id, image]));
   const doc = new globalThis.DOMParser().parseFromString(`<!DOCTYPE html><html><body>${src}</body></html>`, "text/html");
   const root = { tag: null, attrs: null, kids: Array.from(doc.body.childNodes), next: 0, out: [] };
   const stack = [root];
@@ -307,13 +342,28 @@ export function cleanHtml(src) {
     }
     const node = f.kids[f.next++];
     if (node.nodeType === 3) f.out.push(esc(stripInvisible(node.nodeValue)));
-    else if (node.nodeType === 1 && !DROPPED.has(node.localName.toLowerCase())) stack.push(open(node));
+    else if (node.nodeType === 1 && !DROPPED.has(node.localName.toLowerCase())) {
+      const frame = open(node);
+      if (frame.tag === "mcp-image") {
+        const id = node.getAttribute("id");
+        const image = unused.get(id);
+        if (!image) fail("invalid_argument", "Each mcp-image needs a matching id in inline_images, used only once.");
+        unused.delete(id);
+        const src = image.cid ? `cid:${image.cid}` : `data:${image.type};base64,${base64(image.data)}`;
+        const width = image.width === undefined ? "" : ` width="${image.width}"`;
+        f.out.push(`<img src="${src}" alt="${esc(image.name)}"${width}>`);
+      }
+      // A custom element is not void in HTML. Even <mcp-image ... />
+      // can contain all following text, which still needs cleaning.
+      stack.push(frame);
+    }
   }
+  if (unused.size) fail("invalid_argument", "Each inline_images entry needs a matching mcp-image in the HTML body.");
   return root.out.join("").trim();
 }
 
 // bodyHtml is the HTML of the client's body: cleaned HTML or converted text.
-const bodyHtml = (a) => (a.html ? cleanHtml(a.body) : textToHtml(a.body));
+const bodyHtml = (a) => (a.html ? cleanHtml(a.body, a.images) : textToHtml(a.body));
 
 // quoteHtml is the original's text for the quote. trimEnd, not /\s+$/:
 // that regular expression is quadratic on a long run of white space inside
@@ -646,13 +696,24 @@ const latin1 = (bytes) => new TextDecoder("latin1").decode(bytes);
 // attached message (message/rfc822) is written unencoded (asMessage);
 // every other attachment in base64. The boundary is one no unencoded part
 // contains.
-function buildMessage(headerLines, html, atts) {
-  const out = [];
+function buildMessage(headerLines, html, atts, images) {
   const bodyHeaders = "Content-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n";
-  if (atts.length === 0) {
-    out.push(headerLines.join("\r\n") + "\r\n" + bodyHeaders + "\r\n", b64lines(utf8(html)));
-    return out;
+  const body = [bodyHeaders + "\r\n", b64lines(utf8(html))];
+  if (images.length) {
+    const related = "------------related" + globalThis.crypto.randomUUID();
+    body.unshift(`Content-Type: multipart/related; type="text/html"; boundary="${related}"\r\n\r\n--${related}\r\n`);
+    for (const image of images) {
+      body.push(
+        `--${related}\r\nContent-Type: ${image.type}; ${param("name", image.name)}\r\n` +
+        `Content-ID: <${image.cid}>\r\nContent-Disposition: inline; ${param("filename", image.name)}\r\n` +
+        "Content-Transfer-Encoding: base64\r\n\r\n",
+        b64lines(image.data),
+      );
+    }
+    body.push(`--${related}--\r\n`);
   }
+  const out = [headerLines.join("\r\n") + "\r\n"];
+  if (atts.length === 0) return [...out, ...body];
   const parts = atts.map((a) => {
     const type = mimeType(a.contentType);
     const msg = type.toLowerCase() === "message/rfc822" ? asMessage(a.data) : null;
@@ -662,8 +723,8 @@ function buildMessage(headerLines, html, atts) {
   let boundary;
   do boundary = "------------mft" + globalThis.crypto.randomUUID().replaceAll("-", "");
   while (plain.some((t) => t.includes(boundary)));
-  out.push(headerLines.join("\r\n") + "\r\n" + `Content-Type: multipart/mixed; boundary="${boundary}"\r\n\r\nThis is a multi-part message in MIME format.\r\n`);
-  out.push(`--${boundary}\r\n${bodyHeaders}\r\n`, b64lines(utf8(html)));
+  out.push(`Content-Type: multipart/mixed; boundary="${boundary}"\r\n\r\nThis is a multi-part message in MIME format.\r\n`);
+  out.push(`--${boundary}\r\n`, ...body);
   for (const { a, msg, type } of parts) {
     const head = `--${boundary}\r\nContent-Type: ${type}; ${param("name", a.name)}\r\nContent-Disposition: attachment; ${param("filename", a.name)}\r\n`;
     if (msg) out.push(head + `Content-Transfer-Encoding: ${msg.encoding}\r\n\r\n`, msg.data);
@@ -809,7 +870,7 @@ async function replyDraft(run, kind, h, a, who, drafts, forwardAs) {
   }
   const html = htmlDoc(bodyHtml(a) + quoted);
 
-  const given = a.attachments.reduce((n, x) => n + x.data.byteLength, 0);
+  const given = [...a.attachments, ...a.images].reduce((n, x) => n + x.data.byteLength, 0);
   let atts = a.attachments;
   if (kind === "forward") atts = [...atts, ...(forwardAs === "attachment" ? [await attachedOriginal(run, h, given)] : await forwardedAttachments(run, h, given))];
 
@@ -818,7 +879,7 @@ async function replyDraft(run, kind, h, a, who, drafts, forwardAs) {
     const refs = [...o.references.filter((r) => r !== `<${origMid}>`), `<${origMid}>`].slice(-MAX_REFERENCES);
     threading.push(`In-Reply-To: <${origMid}>`, `References: ${refs.join("\r\n ")}`);
   }
-  return importDraft(run, { identity, to, cc, bcc, subject, html, atts, threading }, drafts);
+  return importDraft(run, { identity, to, cc, bcc, subject, html, atts, images: a.images, threading }, drafts);
 }
 
 // importDraft writes a draft as an RFC 5322 message from the identity and
@@ -826,7 +887,7 @@ async function replyDraft(run, kind, h, a, who, drafts, forwardAs) {
 // lands exactly there, and its id is known from the Message-ID set here.
 // X-Identity-Key tells Thunderbird which identity to send it from when the
 // user opens it.
-async function importDraft(run, { identity, to, cc, bcc, subject, html, atts, threading = [] }, drafts) {
+async function importDraft(run, { identity, to, cc, bcc, subject, html, atts, images, threading = [] }, drafts) {
   const domain = oneLine(identity.email).split("@").pop().replace(/[^A-Za-z0-9.-]/g, "");
   const mid = `${globalThis.crypto.randomUUID()}@${domain || "mcp-for-thunderbird.invalid"}`;
   const tag = globalThis.crypto.randomUUID();
@@ -848,7 +909,7 @@ async function importDraft(run, { identity, to, cc, bcc, subject, html, atts, th
     `X-MFT-Draft: ${tag}`,
   );
 
-  const file = new File(buildMessage(lines, html, atts), "draft.eml", { type: "message/rfc822" });
+  const file = new File(buildMessage(lines, html, atts, images), "draft.eml", { type: "message/rfc822" });
   await changing(run, () => tb().messages.import(file, drafts.id, { read: true }), "the draft may have been saved");
   // The opaque id names the draft by the Message-ID set here; it resolves
   // through messages.query({headerMessageId}) like any other id.
@@ -867,7 +928,7 @@ async function newDraft(run, a, identity, drafts) {
     return boxes.map((m) => (m.email ? formatMailbox(m) : m.raw)).filter((x, i, all) => all.indexOf(x) === i);
   };
   const [to, cc, bcc] = [await norm(a.to), await norm(a.cc), await norm(a.bcc)];
-  return importDraft(run, { identity, to, cc, bcc, subject: oneLine(a.subject ?? ""), html: htmlDoc(bodyHtml(a)), atts: a.attachments }, drafts);
+  return importDraft(run, { identity, to, cc, bcc, subject: oneLine(a.subject ?? ""), html: htmlDoc(bodyHtml(a)), atts: a.attachments, images: a.images }, drafts);
 }
 
 async function mailDraft(args, ctx) {
@@ -879,6 +940,7 @@ async function mailDraft(args, ctx) {
   const h = kind === "new" ? null : await message(run, args.id, s);
   const who = await writer(run, args, s, h, a.from);
   const drafts = await draftsFolder(run, who.accountId, s);
+  a.images = await inlineImages(args, a, true);
   if (kind === "new") return newDraft(run, a, who.identity, drafts);
   return replyDraft(run, kind, h, a, who, drafts, forwardAs);
 }
@@ -932,6 +994,7 @@ async function mailCompose(args, ctx) {
   // Thunderbird answers the list itself; a message without one is refused
   // here, so no window opens addressed some other way.
   if (kind === "reply_list") await listAddress(run, answered(await headersOf(run, h.id)));
+  a.images = await inlineImages(args, a, false);
   const html = bodyHtml(a);
   const subject = a.subject === undefined ? undefined : oneLine(a.subject);
 
@@ -944,6 +1007,7 @@ async function mailCompose(args, ctx) {
   // field is passed; for a reply or forward only what the client gave, so
   // Thunderbird fills in the rest from the original.
   const details = { identityId: identity.id };
+  if (a.images.length) details.isPlainText = false;
   if (kind === "new") {
     Object.assign(details, { to: a.to || [], cc: a.cc || [], bcc: a.bcc || [], subject: subject ?? "" });
   } else {
@@ -969,6 +1033,7 @@ async function mailCompose(args, ctx) {
     if (!tab || tab.id === undefined) throw openedWithoutText("Thunderbird did not report the window it opened, so the text was not put in it");
     const d = await intoOpenWindow(run, () => tb().compose.getComposeDetails(tab.id));
     if (d && d.isPlainText) {
+      if (a.images.length) throw openedWithoutText("Thunderbird opened a plain-text editor that cannot display inline images");
       const text = a.html ? htmlToText(html) : stripInvisible(a.body);
       const upd = { plainTextBody: text + "\n\n" + (d.plainTextBody || "") };
       await intoOpenWindow(run, () => tb().compose.setComposeDetails(tab.id, upd));
@@ -999,6 +1064,7 @@ async function mailCompose(args, ctx) {
 const offline = () => globalThis.navigator?.onLine === false;
 
 async function mailSend(args, ctx) {
+  if (args.inline_images !== undefined) fail("invalid_argument", "Use mail_compose or mail_draft for inline images.");
   const s = ctx.settings;
   const a = common(args, { needTo: true });
   const run = newRun(COMPOSE.budgetMs);
